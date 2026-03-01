@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -20,12 +21,37 @@ REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "15"))
 
 @dataclass
 class SessionState:
-    # 每个评测会话独立维护状态：是否已初始化 + 简短对话历史。
+    # 每个评测会话独立维护状态：是否已初始化 + 对话历史 + 持续约束 + 最近候选。
     initialized: bool = False
     history: List[Dict[str, str]] = field(default_factory=list)
+    active_filters: Dict[str, Any] = field(default_factory=dict)
+    last_houses: List[str] = field(default_factory=list)
 
 
 SESSION_STORE: Dict[str, SessionState] = {}
+SUPPORTED_PLATFORMS = ["链家", "安居客", "58同城"]
+ALLOWED_FILTER_KEYS = {
+    "listing_platform",
+    "district",
+    "area",
+    "min_price",
+    "max_price",
+    "bedrooms",
+    "rental_type",
+    "decoration",
+    "orientation",
+    "elevator",
+    "min_area",
+    "max_area",
+    "subway_line",
+    "subway_station",
+    "max_subway_dist",
+    "utilities_type",
+    "commute_to_xierqi_max",
+    "available_from_before",
+    "page",
+    "page_size",
+}
 
 
 class SimApiClient:
@@ -162,11 +188,13 @@ def parse_intent_with_model(
         "你是租房助手的意图解析器。"
         "请只输出一个JSON对象，不要输出任何多余文本。"
         "字段: intent(chat/search/rent/terminate/offline/nearby_landmarks), "
-        "house_id, platform, landmark, community, filters(object), max_distance_m(number)。"
+        "house_id, platform, landmark, community, filters(object), max_distance_m(number), "
+        "compare_platform(boolean), clear_fields(array[string])。"
         "filters可包含: district, area, min_price, max_price, bedrooms, rental_type, "
         "decoration, orientation, elevator, min_area, max_area, subway_station, max_subway_dist, "
         "utilities_type, commute_to_xierqi_max, available_from_before, listing_platform。"
-        "若无则留空字符串或空对象。"
+        "若用户表达修改条件，仅返回本轮新增/修改的filters。若用户明确删除条件，请在clear_fields返回字段名。"
+        "若无则留空字符串、空对象或空数组。"
     )
     # 给意图解析补充最近历史，提升多轮指代与条件继承的稳定性。
     recent_history = []
@@ -193,10 +221,340 @@ def normalize_parsed(parsed: Dict[str, Any]) -> Dict[str, Any]:
         "community": str(parsed.get("community", "") or ""),
         "filters": parsed.get("filters", {}) if isinstance(parsed.get("filters"), dict) else {},
         "max_distance_m": parsed.get("max_distance_m", None),
+        "compare_platform": bool(parsed.get("compare_platform", False)),
+        "clear_fields": parsed.get("clear_fields", []) if isinstance(parsed.get("clear_fields"), list) else [],
     }
     if result["platform"] and "listing_platform" not in result["filters"]:
         result["filters"]["listing_platform"] = result["platform"]
     return result
+
+
+def _safe_int(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        if isinstance(value, str):
+            value = value.strip()
+            if value == "":
+                return None
+        return int(float(value))
+    except Exception:
+        return None
+
+
+def _safe_float(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        if isinstance(value, str):
+            value = value.strip()
+            if value == "":
+                return None
+        return float(value)
+    except Exception:
+        return None
+
+
+def _to_bool_string(value: Any) -> Optional[str]:
+    text = str(value).strip().lower()
+    if text in {"true", "1", "yes", "y", "有", "是"}:
+        return "true"
+    if text in {"false", "0", "no", "n", "无", "否"}:
+        return "false"
+    return None
+
+
+def normalize_filters(filters: Dict[str, Any]) -> Dict[str, Any]:
+    # 规范 filters 的字段和值，避免非法参数影响查询稳定性。
+    out: Dict[str, Any] = {}
+    if not isinstance(filters, dict):
+        return out
+    for key, value in filters.items():
+        if key not in ALLOWED_FILTER_KEYS:
+            continue
+        if value is None:
+            continue
+        if isinstance(value, str) and value.strip() == "":
+            continue
+        out[key] = value
+
+    for nk in ["min_price", "max_price", "min_area", "max_area", "max_subway_dist", "commute_to_xierqi_max", "page", "page_size"]:
+        if nk in out:
+            iv = _safe_int(out[nk])
+            if iv is None:
+                out.pop(nk, None)
+            else:
+                out[nk] = iv
+
+    if "elevator" in out:
+        bv = _to_bool_string(out["elevator"])
+        if bv is None:
+            out.pop("elevator", None)
+        else:
+            out["elevator"] = bv
+
+    if "listing_platform" in out and out["listing_platform"] not in SUPPORTED_PLATFORMS:
+        out.pop("listing_platform", None)
+    return out
+
+
+def enrich_filters_from_text(message: str, filters: Dict[str, Any]) -> Dict[str, Any]:
+    # 模型抽取基础上补齐常见关键条件，提升稳定性。
+    text = message or ""
+    out = dict(filters)
+
+    if "district" not in out:
+        district_match = re.search(r"(海淀|朝阳|通州|昌平|大兴|房山|西城|丰台|顺义|东城)", text)
+        if district_match:
+            out["district"] = district_match.group(1)
+
+    if "bedrooms" not in out:
+        bedroom_map = {"一居": "1", "1居": "1", "两居": "2", "2居": "2", "三居": "3", "3居": "3", "四居": "4", "4居": "4"}
+        for k, v in bedroom_map.items():
+            if k in text:
+                out["bedrooms"] = v
+                break
+
+    if "max_price" not in out:
+        max_price = re.search(r"(?:预算|最多|不超过|以内)\s*(\d+)", text)
+        if max_price:
+            out["max_price"] = int(max_price.group(1))
+
+    if "min_area" not in out:
+        min_area = re.search(r"(\d+)\s*(?:平米|平|㎡)\s*(?:以上|起)", text)
+        if min_area:
+            out["min_area"] = int(min_area.group(1))
+
+    if "max_subway_dist" not in out:
+        if "近地铁" in text:
+            out["max_subway_dist"] = 800
+        elif "地铁可达" in text:
+            out["max_subway_dist"] = 1000
+
+    if "rental_type" not in out:
+        if "整租" in text:
+            out["rental_type"] = "整租"
+        elif "合租" in text:
+            out["rental_type"] = "合租"
+
+    if "decoration" not in out:
+        for d in ["豪华", "精装", "简装", "毛坯", "空房"]:
+            if d in text:
+                out["decoration"] = d
+                break
+
+    if "elevator" not in out and "电梯" in text:
+        out["elevator"] = "true"
+    if "utilities_type" not in out and "民水民电" in text:
+        out["utilities_type"] = "民水民电"
+    return normalize_filters(out)
+
+
+def extract_clear_fields(parsed_clear_fields: List[Any], message: str) -> List[str]:
+    # 支持模型返回的 clear_fields，也支持文本中的“去掉xx条件”。
+    clear_fields: List[str] = []
+    for item in parsed_clear_fields:
+        key = str(item or "").strip()
+        if key in ALLOWED_FILTER_KEYS:
+            clear_fields.append(key)
+
+    text = message or ""
+    if any(k in text for k in ["重置", "重新开始", "清空条件", "全部重来"]):
+        return list(ALLOWED_FILTER_KEYS)
+    if "去掉预算" in text or "不限制预算" in text:
+        clear_fields.extend(["min_price", "max_price"])
+    if "不看地铁" in text or "去掉地铁" in text:
+        clear_fields.extend(["max_subway_dist", "subway_station", "subway_line"])
+    if "不限制面积" in text:
+        clear_fields.extend(["min_area", "max_area"])
+
+    return list(dict.fromkeys([k for k in clear_fields if k in ALLOWED_FILTER_KEYS]))
+
+
+def merge_session_filters(
+    previous_filters: Dict[str, Any],
+    current_filters: Dict[str, Any],
+    clear_fields: List[str],
+) -> Dict[str, Any]:
+    # 多轮继承策略：上轮约束 + 本轮增量覆盖 - 显式清除。
+    merged = dict(previous_filters or {})
+    for key in clear_fields:
+        merged.pop(key, None)
+    for key, value in current_filters.items():
+        merged[key] = value
+    return normalize_filters(merged)
+
+
+def wants_platform_compare(message: str, parsed: Dict[str, Any], filters: Dict[str, Any]) -> bool:
+    if parsed.get("compare_platform"):
+        return True
+    text = message or ""
+    if any(k in text for k in ["比价", "平台对比", "各平台", "哪个便宜", "三平台", "跨平台"]):
+        return True
+    count = sum(1 for p in SUPPORTED_PLATFORMS if p in text)
+    if count >= 2:
+        return True
+    if "listing_platform" in filters:
+        return False
+    return False
+
+
+def get_house_id(item: Dict[str, Any]) -> str:
+    hid = item.get("house_id") or item.get("id") or ""
+    return str(hid)
+
+
+def get_num_field(item: Dict[str, Any], keys: List[str]) -> Optional[float]:
+    for key in keys:
+        if key in item:
+            val = _safe_float(item.get(key))
+            if val is not None:
+                return val
+    return None
+
+
+def get_text_field(item: Dict[str, Any], keys: List[str]) -> str:
+    for key in keys:
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def compute_house_score(item: Dict[str, Any], filters: Dict[str, Any]) -> float:
+    # 多维打分：硬条件命中 + 价格/通勤/地铁等软偏好。
+    score = 0.0
+    price = get_num_field(item, ["price", "rent", "monthly_rent"])
+    area = get_num_field(item, ["area", "area_sqm"])
+    subway_dist = get_num_field(item, ["subway_distance", "distance_to_subway"])
+    commute = get_num_field(item, ["commute_to_xierqi", "commute_to_xierqi_minutes"])
+    bedrooms = get_num_field(item, ["bedrooms", "room_count"])
+    district = get_text_field(item, ["district"])
+    decoration = get_text_field(item, ["decoration"])
+    orientation = get_text_field(item, ["orientation"])
+    utilities = get_text_field(item, ["utilities_type"])
+    elevator = str(item.get("elevator", "")).lower()
+
+    if filters.get("district") and filters["district"] in district:
+        score += 14
+    if filters.get("bedrooms") and bedrooms is not None and int(float(filters["bedrooms"])) == int(bedrooms):
+        score += 12
+    if filters.get("rental_type"):
+        rental_type = get_text_field(item, ["rental_type"])
+        if filters["rental_type"] in rental_type:
+            score += 8
+    if filters.get("decoration") and filters["decoration"] in decoration:
+        score += 6
+    if filters.get("orientation") and filters["orientation"] in orientation:
+        score += 4
+    if filters.get("utilities_type") and filters["utilities_type"] in utilities:
+        score += 4
+    if filters.get("elevator"):
+        want_elevator = filters["elevator"] == "true"
+        has_elevator = elevator in {"true", "1", "yes"}
+        if want_elevator == has_elevator:
+            score += 4
+
+    if price is not None:
+        max_price = _safe_float(filters.get("max_price"))
+        min_price = _safe_float(filters.get("min_price"))
+        if max_price is not None:
+            if price <= max_price:
+                score += 12
+                score += max(0.0, min(6.0, (max_price - price) / max(max_price, 1) * 6))
+            else:
+                score -= min(10.0, (price - max_price) / max(max_price, 1) * 20)
+        if min_price is not None:
+            if price >= min_price:
+                score += 3
+            else:
+                score -= 3
+
+    if area is not None:
+        min_area = _safe_float(filters.get("min_area"))
+        max_area = _safe_float(filters.get("max_area"))
+        if min_area is not None:
+            score += 8 if area >= min_area else -6
+        if max_area is not None:
+            score += 4 if area <= max_area else -4
+
+    if subway_dist is not None and _safe_float(filters.get("max_subway_dist")) is not None:
+        max_subway_dist = float(filters["max_subway_dist"])
+        if subway_dist <= max_subway_dist:
+            score += 10
+            score += max(0.0, min(4.0, (max_subway_dist - subway_dist) / max(max_subway_dist, 1) * 4))
+        else:
+            score -= 8
+
+    if commute is not None and _safe_float(filters.get("commute_to_xierqi_max")) is not None:
+        max_commute = float(filters["commute_to_xierqi_max"])
+        if commute <= max_commute:
+            score += 8
+        else:
+            score -= 8
+
+    platform_count = _safe_int(item.get("_platform_count")) or 1
+    if platform_count >= 2:
+        score += 2  # 同房源多平台出现，通常更利于比价与稳定决策。
+    return score
+
+
+def rank_houses(items: List[Dict[str, Any]], filters: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if not items:
+        return []
+    ranked: List[Tuple[float, float, Dict[str, Any]]] = []
+    for item in items:
+        score = compute_house_score(item, filters)
+        price = get_num_field(item, ["price", "rent", "monthly_rent"])
+        price_sort = price if price is not None else 10**9
+        item_copy = dict(item)
+        item_copy["_score"] = round(score, 3)
+        ranked.append((score, price_sort, item_copy))
+    ranked.sort(key=lambda x: (-x[0], x[1]))
+    return [x[2] for x in ranked]
+
+
+def search_compare_platforms(
+    filters: Dict[str, Any],
+    tool_results: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], str]:
+    # 跨平台策略：同条件查询三平台，按 house_id 合并并附带平台价差信息。
+    merged: Dict[str, Dict[str, Any]] = {}
+    for platform in SUPPORTED_PLATFORMS:
+        pf = dict(filters)
+        pf["listing_platform"] = platform
+        pf.setdefault("page", 1)
+        pf.setdefault("page_size", 50)
+        ret = sim_client.search_houses(pf)
+        tool_results.append({"name": f"houses_search_{platform}", "success": True, "output": ret})
+        items = house_items_from_response(ret)
+        for it in items:
+            house_id = get_house_id(it)
+            if not house_id:
+                continue
+            price = get_num_field(it, ["price", "rent", "monthly_rent"])
+            row = merged.setdefault(
+                house_id,
+                {"item": dict(it), "platform_prices": {}, "platform_count": 0},
+            )
+            row["platform_prices"][platform] = price
+            row["platform_count"] = len(row["platform_prices"])
+            # 用最低价平台的记录作为该房源代表记录。
+            current_best_price = get_num_field(row["item"], ["price", "rent", "monthly_rent"])
+            if price is not None and (current_best_price is None or price < current_best_price):
+                row["item"] = dict(it)
+
+    candidates: List[Dict[str, Any]] = []
+    for hid, row in merged.items():
+        item = dict(row["item"])
+        item["house_id"] = hid
+        item["_platform_prices"] = row["platform_prices"]
+        item["_platform_count"] = row["platform_count"]
+        candidates.append(item)
+
+    multi_platform_cnt = sum(1 for x in candidates if (_safe_int(x.get("_platform_count")) or 0) >= 2)
+    summary = f"已完成三平台比价，共检索 {len(candidates)} 套房源，其中 {multi_platform_cnt} 套可跨平台比价。"
+    return candidates, summary
 
 
 def house_items_from_response(data: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -212,7 +570,7 @@ def house_items_from_response(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     return []
 
 
-def build_search_response(items: List[Dict[str, Any]], message: str) -> str:
+def build_search_response(items: List[Dict[str, Any]], message: str, summary: str = "") -> str:
     # 比赛规则：房源查询结果必须返回 JSON 字符串，且包含 message + houses 字段。
     top = items[:5]
     house_ids = []
@@ -223,7 +581,8 @@ def build_search_response(items: List[Dict[str, Any]], message: str) -> str:
     if not house_ids:
         payload = {"message": "未找到符合条件的房源，请放宽筛选条件后再试。", "houses": []}
     else:
-        payload = {"message": f"为您找到 {len(house_ids)} 套候选房源（最多展示5套）。", "houses": house_ids}
+        extra = f" {summary}" if summary else ""
+        payload = {"message": f"为您找到 {len(house_ids)} 套候选房源（最多展示5套）。{extra}".strip(), "houses": house_ids}
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -254,13 +613,20 @@ def ensure_session_initialized(state: SessionState, tool_results: List[Dict[str,
         tool_results.append({"name": "houses_init", "success": False, "output": str(e)})
 
 
-def handle_search_intent(parsed: Dict[str, Any], tool_results: List[Dict[str, Any]]) -> str:
+def handle_search_intent(
+    parsed: Dict[str, Any],
+    user_message: str,
+    state: SessionState,
+    tool_results: List[Dict[str, Any]],
+) -> str:
     # 搜索流程：
     # 1) 有地标：先查地标，再走 nearby 房源查询
     # 2) 无地标：直接走 by_platform 通用筛选
-    filters = parsed.get("filters", {})
+    filters = dict(parsed.get("filters", {}))
     filters.setdefault("page", 1)
     filters.setdefault("page_size", 50)
+    compare_mode = wants_platform_compare(user_message, parsed, filters)
+    summary = ""
 
     if parsed.get("landmark"):
         landmark_name = parsed["landmark"]
@@ -279,12 +645,25 @@ def handle_search_intent(parsed: Dict[str, Any], tool_results: List[Dict[str, An
             ret = sim_client.houses_nearby(nearby_params)
             tool_results.append({"name": "houses_nearby", "success": True, "output": ret})
             items = house_items_from_response(ret)
-            return build_search_response(items, "")
+            ranked = rank_houses(items, filters)
+            top5 = ranked[:5]
+            state.last_houses = [get_house_id(x) for x in top5 if get_house_id(x)]
+            return build_search_response(top5, user_message)
 
-    ret = sim_client.search_houses(filters)
-    tool_results.append({"name": "houses_search", "success": True, "output": ret})
-    items = house_items_from_response(ret)
-    return build_search_response(items, "")
+    if compare_mode:
+        items, summary = search_compare_platforms(filters, tool_results)
+    else:
+        ret = sim_client.search_houses(filters)
+        tool_results.append({"name": "houses_search", "success": True, "output": ret})
+        items = house_items_from_response(ret)
+
+    ranked = rank_houses(items, filters)
+    top5 = ranked[:5]
+    state.last_houses = [get_house_id(x) for x in top5 if get_house_id(x)]
+    if top5:
+        score_debug = [{"house_id": get_house_id(x), "score": x.get("_score")} for x in top5]
+        tool_results.append({"name": "ranking_top5", "success": True, "output": score_debug})
+    return build_search_response(top5, user_message, summary=summary)
 
 
 def handle_house_action_intent(parsed: Dict[str, Any], intent: str, tool_results: List[Dict[str, Any]]) -> str:
@@ -342,7 +721,7 @@ def dispatch_intent(
 ) -> str:
     # 意图分发器：让 chat_handler 主流程更薄、更易读。
     if intent == "search":
-        return handle_search_intent(parsed, tool_results)
+        return handle_search_intent(parsed, user_message, state, tool_results)
     if intent in {"rent", "terminate", "offline"}:
         return handle_house_action_intent(parsed, intent, tool_results)
     if intent == "nearby_landmarks":
@@ -387,10 +766,24 @@ def chat_handler() -> Tuple[Any, int]:
         )
         or {}
     )
+    parsed["filters"] = enrich_filters_from_text(user_message, normalize_filters(parsed.get("filters", {})))
 
     response_text = ""
     status = "success"
     intent = parsed.get("intent", "chat")
+
+    if intent == "search":
+        clear_fields = extract_clear_fields(parsed.get("clear_fields", []), user_message)
+        merged_filters = merge_session_filters(
+            previous_filters=state.active_filters,
+            current_filters=parsed.get("filters", {}),
+            clear_fields=clear_fields,
+        )
+        parsed["filters"] = merged_filters
+        # 若用户本轮没带分页参数，统一用稳定默认值。
+        parsed["filters"].setdefault("page", 1)
+        parsed["filters"].setdefault("page_size", 50)
+        tool_results.append({"name": "effective_filters", "success": True, "output": parsed["filters"]})
 
     # 占位符 URL 保护：若仿真服务未配置，直接返回错误提示。
     if "__" in SIM_BASE_URL and intent in {"search", "rent", "terminate", "offline", "nearby_landmarks"}:
@@ -407,6 +800,8 @@ def chat_handler() -> Tuple[Any, int]:
                 model_ip=model_ip,
                 tool_results=tool_results,
             )
+            if intent == "search":
+                state.active_filters = dict(parsed.get("filters", {}))
         except Exception as e:
             status = "error"
             response_text = f"处理失败：{e}"
